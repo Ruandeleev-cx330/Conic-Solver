@@ -1,0 +1,3 @@
+sympy
+matplotlib   # 后续 GUI 需要，当前 CLI 可暂不安装
+PyQt6        # 后续 GUI 需要
