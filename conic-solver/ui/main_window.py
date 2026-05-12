@@ -1,6 +1,6 @@
 from PyQt6.QtWidgets import (
     QMainWindow, QHBoxLayout, QVBoxLayout, QWidget, QSplitter,
-    QPushButton, QLabel, QStatusBar
+    QPushButton, QLabel, QStatusBar, QComboBox, QLineEdit
 )
 from PyQt6.QtCore import Qt
 from core.solver import GeometrySolver
@@ -44,6 +44,38 @@ class MainWindow(QMainWindow):
         nav_layout.addWidget(self.solution_label)
         nav_layout.addStretch()
         bottom_layout.addLayout(nav_layout)
+
+        # ----- 目标计算区 -----
+        target_group_layout = QHBoxLayout()
+        target_group_layout.addWidget(QLabel("计算目标:"))
+
+        self.target_type_combo = QComboBox()
+        self.target_type_combo.addItems([
+            "自定义表达式",
+            "两点距离",
+            "直线斜率",
+            "两直线夹角",
+            "点到直线距离"
+        ])
+        target_group_layout.addWidget(self.target_type_combo)
+
+        # 动态选择器容器
+        self.target_select_layout = QHBoxLayout()
+        target_group_layout.addLayout(self.target_select_layout)
+
+        self.calc_target_btn = QPushButton("计算")
+        self.calc_target_btn.clicked.connect(self.on_calc_target)
+        target_group_layout.addWidget(self.calc_target_btn)
+
+        self.target_result_label = QLabel("结果: ")
+        target_group_layout.addWidget(self.target_result_label)
+        target_group_layout.addStretch()
+
+        bottom_layout.addLayout(target_group_layout)
+
+        # 初始化目标选择器
+        self.update_target_selectors()
+        self.target_type_combo.currentIndexChanged.connect(self.update_target_selectors)
 
         # 垂直分割器：上（输入+画布），下（步骤+按钮）
         top_bottom_splitter = QSplitter(Qt.Orientation.Vertical)
@@ -111,3 +143,123 @@ class MainWindow(QMainWindow):
         if self.solutions:
             self.current_solution_index = (self.current_solution_index + 1) % len(self.solutions)
             self.update_display()
+
+    def update_target_selectors(self):
+        # 清除旧的动态控件
+        while self.target_select_layout.count():
+            item = self.target_select_layout.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.deleteLater()
+
+        target_type = self.target_type_combo.currentText()
+        obj_names = list(self.solver.objects.keys())
+
+        if target_type == "两点距离":
+            self.target_select_layout.addWidget(QLabel("点1:"))
+            self.target_p1_combo = QComboBox()
+            self.target_p1_combo.addItems(obj_names)
+            self.target_select_layout.addWidget(self.target_p1_combo)
+            self.target_select_layout.addWidget(QLabel("点2:"))
+            self.target_p2_combo = QComboBox()
+            self.target_p2_combo.addItems(obj_names)
+            self.target_select_layout.addWidget(self.target_p2_combo)
+
+        elif target_type == "直线斜率":
+            self.target_select_layout.addWidget(QLabel("直线:"))
+            self.target_line_combo = QComboBox()
+            self.target_line_combo.addItems(obj_names)
+            self.target_select_layout.addWidget(self.target_line_combo)
+
+        elif target_type == "两直线夹角":
+            self.target_select_layout.addWidget(QLabel("直线1:"))
+            self.target_l1_combo = QComboBox()
+            self.target_l1_combo.addItems(obj_names)
+            self.target_select_layout.addWidget(self.target_l1_combo)
+            self.target_select_layout.addWidget(QLabel("直线2:"))
+            self.target_l2_combo = QComboBox()
+            self.target_l2_combo.addItems(obj_names)
+            self.target_select_layout.addWidget(self.target_l2_combo)
+
+        elif target_type == "点到直线距离":
+            self.target_select_layout.addWidget(QLabel("点:"))
+            self.target_p_combo = QComboBox()
+            self.target_p_combo.addItems(obj_names)
+            self.target_select_layout.addWidget(self.target_p_combo)
+            self.target_select_layout.addWidget(QLabel("直线:"))
+            self.target_l_combo = QComboBox()
+            self.target_l_combo.addItems(obj_names)
+            self.target_select_layout.addWidget(self.target_l_combo)
+
+        elif target_type == "自定义表达式":
+            self.target_select_layout.addWidget(QLabel("表达式:"))
+            self.target_expr_edit = QLineEdit()
+            self.target_expr_edit.setPlaceholderText("例如 P.x + L.k")
+            self.target_select_layout.addWidget(self.target_expr_edit)
+
+    def on_calc_target(self):
+        if not self.solutions:
+            self.target_result_label.setText("请先求解")
+            return
+        sol = self.solutions[self.current_solution_index]
+        target_type = self.target_type_combo.currentText()
+
+        try:
+            from core.target import (distance_expr, slope_expr, angle_between_expr,
+                                     point_to_line_distance_expr)
+            expr = None
+            if target_type == "自定义表达式":
+                expr_text = self.target_expr_edit.text().strip()
+                if not expr_text:
+                    self.target_result_label.setText("请输入表达式")
+                    return
+                # 创建一个包含对象属性的命名空间
+                local_vars = {}
+                for name, obj in self.solver.objects.items():
+                    # 将对象本身放入，以及它的属性
+                    local_vars[name] = obj
+                    if isinstance(obj, Point):
+                        local_vars[f"{name}.x"] = obj.x
+                        local_vars[f"{name}.y"] = obj.y
+                    elif isinstance(obj, Line):
+                        # 提取斜率等
+                        x_sym, y_sym = sp.symbols('x y')
+                        k = slope_expr(obj, x_sym, y_sym)
+                        local_vars[f"{name}.k"] = k
+                        # 截距 b 较复杂，暂不暴露，可后续扩展
+                # 使用 sympy 解析表达式
+                expr = sp.sympify(expr_text, locals=local_vars)
+            elif target_type == "两点距离":
+                p1 = self.solver.objects[self.target_p1_combo.currentText()]
+                p2 = self.solver.objects[self.target_p2_combo.currentText()]
+                expr = distance_expr(p1, p2)
+            elif target_type == "直线斜率":
+                line = self.solver.objects[self.target_line_combo.currentText()]
+                x_sym, y_sym = sp.symbols('x y')
+                expr = slope_expr(line, x_sym, y_sym)
+            elif target_type == "两直线夹角":
+                l1 = self.solver.objects[self.target_l1_combo.currentText()]
+                l2 = self.solver.objects[self.target_l2_combo.currentText()]
+                expr = angle_between_expr(l1, l2)
+            elif target_type == "点到直线距离":
+                p = self.solver.objects[self.target_p_combo.currentText()]
+                l = self.solver.objects[self.target_l_combo.currentText()]
+                expr = point_to_line_distance_expr(p, l)
+            else:
+                self.target_result_label.setText("未知目标类型")
+                return
+
+            # 代入当前解
+            if expr is not None:
+                # 先代入解
+                substituted = expr.subs(sol)
+                # 数值化
+                try:
+                    value = float(sp.N(substituted))
+                    self.target_result_label.setText(f"结果: {value:.6g}")
+                except:
+                    self.target_result_label.setText(f"结果: {substituted}")
+                # 可选：记录步骤
+                self.recorder.add_step(f"计算目标 ({target_type}): {expr} = {substituted}")
+        except Exception as e:
+            self.target_result_label.setText(f"错误: {str(e)}")
