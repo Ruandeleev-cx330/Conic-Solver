@@ -4,6 +4,29 @@ from .step_generator import StepRecorder
 from .geometry import Point, Line, Conic   # 新增此行
 
 class GeometrySolver:
+    @staticmethod
+    def _partition_equations(eqs, unknowns):
+        """将方程组分为线性方程和非线性方程"""
+        linear_eqs = []
+        nonlinear_eqs = []
+        for eq in eqs:
+            # 判断是否为线性：检查关于 unknowns 的最高总次数 ≤1
+            # 先将等式转为表达式 = 0
+            if isinstance(eq, sp.Eq):
+                expr = sp.simplify(eq.lhs - eq.rhs)
+            else:
+                expr = sp.simplify(eq)
+            # 使用 Poly 判断
+            try:
+                poly = sp.Poly(expr, *unknowns)
+                if poly.total_degree() <= 1:
+                    linear_eqs.append(sp.Eq(expr, 0))
+                else:
+                    nonlinear_eqs.append(sp.Eq(expr, 0))
+            except sp.PolynomialError:
+                nonlinear_eqs.append(sp.Eq(expr, 0))
+        return linear_eqs, nonlinear_eqs
+
     def __init__(self):
         self.objects = {}          # name -> GeometricObject
         self.constraints = []      # list of Constraint
@@ -98,38 +121,90 @@ class GeometrySolver:
                 # 同时需要添加直线过切点的约束（已在 TangentLine 的 to_equations 中处理）
         # 后续可扩展：若直线仅有“过点”约束，自动设参数（已在 Line 缺省构造中实现）
 
-    def solve(self, step_recorder: StepRecorder = None):
+    def solve(self, step_recorder=None, progress_callback=None):
+        """
+        符号求解（分步优化）
+        progress_callback: 可调用对象，接收字符串描述当前进度
+        """
         if step_recorder:
             step_recorder.clear()
-            # 阶段1：设未知数
             step_recorder.start_phase("引入未知数")
-            self.auto_add_unknowns(step_recorder)  # 会在内部添加设参步骤
+            self.auto_add_unknowns(step_recorder)
 
+        if progress_callback:
+            progress_callback("构建约束方程组...")
         eqs = self.build_equations()
         unknowns = [s for s in self.symbols if isinstance(s, sp.Symbol)]
-
-        if step_recorder:
-            # 阶段2：列出所有约束方程
-            step_recorder.start_phase("根据几何条件列方程")
-            step_recorder.add_step("得到以下方程组：", [sp.Eq(e, 0) if isinstance(e, sp.Expr) else e for e in eqs])
 
         if not unknowns:
             self.solutions = []
             return []
 
-        # 阶段3：求解
-        if step_recorder:
-            step_recorder.start_phase("联立求解方程组")
-        solutions = sp.solve(eqs, unknowns, dict=True)
-        self.solutions = solutions
+        # 将方程转为等式形式
+        eqs = [sp.Eq(sp.simplify(e.lhs - e.rhs) if isinstance(e, sp.Eq) else sp.simplify(e), 0) for e in eqs]
 
-        if step_recorder:
-            if len(solutions) == 0:
-                step_recorder.add_step("方程组无解。", result=[])
-            else:
-                step_recorder.add_step(f"解得 {len(solutions)} 组解：", result=solutions)
+        if progress_callback:
+            progress_callback("分离线性与非线性方程...")
+        linear_eqs, nonlinear_eqs = self._partition_equations(eqs, unknowns)
 
-        return solutions
+        # 先解线性部分
+        sub_solutions = {}
+        if linear_eqs:
+            if progress_callback:
+                progress_callback(f"求解线性方程组 ({len(linear_eqs)} 个方程)...")
+            # 从线性方程中解出部分变量
+            try:
+                sol_linear = sp.solve(linear_eqs, unknowns, dict=True, manual=True, simplify=False)
+            except Exception:
+                sol_linear = sp.solve(linear_eqs, unknowns, dict=True)
+            if sol_linear:
+                # 取第一组解（线性方程应有唯一解或无穷多解，此处取第一组用于消元）
+                sub_solutions = sol_linear[0]
+                # 代入非线性方程及剩余未知数
+                new_nonlinear = []
+                for eq in nonlinear_eqs:
+                    new_eq = eq.subs(sub_solutions)
+                    new_nonlinear.append(sp.simplify(new_eq))
+                # 剩余未知数
+                remaining_unknowns = [u for u in unknowns if u not in sub_solutions]
+                unknowns = remaining_unknowns
+                nonlinear_eqs = new_nonlinear
+
+        if progress_callback:
+            progress_callback(f"求解非线性方程组 ({len(nonlinear_eqs)} 个方程, {len(unknowns)} 个未知数)...")
+
+        # 求解剩余方程
+        if nonlinear_eqs:
+            # 尝试 Groebner 基预处理（可选）
+            # 直接求解
+            try:
+                rest_solutions = sp.solve(nonlinear_eqs, unknowns, dict=True)
+            except Exception:
+                # 如果失败，回退到最原始的所有方程一起解
+                rest_solutions = sp.solve(eqs, unknowns, dict=True)
+        else:
+            rest_solutions = [{}]  # 无剩余方程，解为线性部分的唯一解
+
+        # 合并解
+        final_solutions = []
+        for rs in rest_solutions:
+            merged = {**sub_solutions, **rs}
+            # 对合并解进行简化
+            merged_simplified = {k: sp.simplify(v) for k, v in merged.items()}
+            final_solutions.append(merged_simplified)
+
+        self.solutions = final_solutions
+
+        if progress_callback:
+            progress_callback("求解完成")
+
+        # 步骤记录（不变，但根据阶段简化）
+        if step_recorder:
+            step_recorder.start_phase("方程组与求解")
+            step_recorder.add_step("约束方程组：", [sp.Eq(e, 0) for e in eqs])
+            step_recorder.add_step(f"解得 {len(final_solutions)} 组解：", final_solutions)
+
+        return final_solutions
 
     def get_object_value(self, obj_name, solution: dict):
         """给定一组解，计算某个对象的数值形式（用于后续绘图）"""

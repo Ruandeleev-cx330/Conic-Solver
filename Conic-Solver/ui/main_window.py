@@ -8,6 +8,7 @@ from core.step_generator import StepRecorder
 from ui.input_panel import InputPanel
 from ui.canvas import PlotCanvas
 from ui.step_viewer import StepViewer
+from core.solver_thread import SolverThread
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -39,11 +40,17 @@ class MainWindow(QMainWindow):
         self.solve_btn = QPushButton("求解")
         self.solution_label = QLabel("未求解")
         nav_layout.addWidget(self.solve_btn)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.setEnabled(False)
+        nav_layout.addWidget(self.cancel_btn)
         nav_layout.addWidget(self.prev_btn)
         nav_layout.addWidget(self.next_btn)
         nav_layout.addWidget(self.solution_label)
         nav_layout.addStretch()
         bottom_layout.addLayout(nav_layout)
+
+        self.progress_label = QLabel("")
+        bottom_layout.addWidget(self.progress_label)
 
         # ----- 目标计算区 -----
         target_group_layout = QHBoxLayout()
@@ -97,17 +104,43 @@ class MainWindow(QMainWindow):
         self.update_nav_buttons()
 
     def on_solve(self):
-        """触发求解"""
+        if hasattr(self, 'solver_thread') and self.solver_thread.isRunning():
+            return  # 已有求解进行中
         if not self.solver.constraints:
             self.statusBar.showMessage("请先添加约束", 3000)
             return
+
+        self.solutions = []
         self.recorder.clear()
-        try:
-            self.solutions = self.solver.solve(self.recorder)
-        except Exception as e:
-            self.statusBar.showMessage(f"求解失败: {str(e)}")
-            self.solutions = []
-        self.current_solution_index = 0
+        self.solver_thread = SolverThread(self.solver)
+        self.solver_thread.progress.connect(self.on_solve_progress)
+        self.solver_thread.finished.connect(self.on_solve_finished)
+        self.solver_thread.error.connect(self.on_solve_error)
+        self.cancel_btn.setEnabled(True)
+        self.cancel_btn.clicked.connect(self.solver_thread.cancel)
+        self.solve_btn.setEnabled(False)
+        self.solver_thread.start()
+
+    def on_solve_progress(self, msg):
+        self.progress_label.setText(msg)
+
+    def on_solve_finished(self, solutions, recorder):
+        self.solutions = solutions
+        self.recorder = recorder
+        self.solver_thread = None
+        self.cancel_btn.setEnabled(False)
+        self.solve_btn.setEnabled(True)
+        self.progress_label.setText("")
+        self.update_display()
+
+    def on_solve_error(self, err_msg):
+        self.progress_label.setText("")
+        self.statusBar.showMessage(err_msg, 5000)
+        self.solutions = []
+        self.recorder.clear()
+        self.solver_thread = None
+        self.cancel_btn.setEnabled(False)
+        self.solve_btn.setEnabled(True)
         self.update_display()
 
     def update_display(self):
